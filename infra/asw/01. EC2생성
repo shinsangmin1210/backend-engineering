@@ -1,0 +1,569 @@
+# AWS EC2 구축 및 보안·서버 운영 가이드
+
+> 공개용 기술 학습 문서 | 가상의 SampleApp 개발 서버 구축 예제
+>
+> 목적: 단순 설치 명령어 암기가 아니라 각 구성 요소의 역할, 선택 이유, 통신 흐름, 장애 원인을 다른 개발자에게 설명하고 동일한 환경을 재구축할 수 있도록 한다.
+
+## 1. 구축 목표와 범위
+
+AWS EC2 한 대에 Git, PostgreSQL 17, Docker/Jenkins, Django 애플리케이션 실행환경을 구성한다. 관리자는 IAM과 SSM을 통해 접근하고, DB와 Jenkins는 인터넷에 직접 공개하지 않는 것을 권장한다. 단일 서버 구성은 개발 비용과 복잡성을 줄이지만 장애 격리 및 확장성에는 한계가 있다.
+
+### 사례와 예제의 구분
+
+이 문서는 개발 서버 구축 경험을 일반화한 공개용 가이드다. 프로젝트명, 계정명, IP 주소, 저장소 URL, 리소스 이름 및 경로는 모두 가상의 예시로 치환하였다. 인스턴스 타입, 리전, 디스크 용량 및 네트워크 구성도 설명을 위한 예시이며 특정 실서버의 설정을 나타내지 않는다. 장애 사례는 재현 가능한 일반적인 상황으로 정리하였다. 명령은 Amazon Linux 2023 기준이며 실제 서버에서 실행 검증한 것은 아니다.
+
+| 예시 값 | 의미 |
+|---|---|
+| `sampleapp-dev-server` | EC2 이름 태그 |
+| `10.0.1.10` | 가상 VPC 내부 IP |
+| `203.0.113.10` | 문서용 공인 IP (RFC 5737, 실제 접속 불가) |
+| `ACCOUNT_ID`, `INSTANCE_ID`, `PUBLIC_IP` | 실행 전 자신의 환경에 맞게 변경할 자리표시자 |
+| `sampleapp`, `sampleapp_dev1` | 예시 OS 사용자, IAM 사용자 |
+| `https://github.com/YOUR_ORG/YOUR_REPOSITORY.git` | 실제 저장소 URL로 교체할 예시 |
+
+> 공개 저장소에는 실제 계정 ID, IP, 인스턴스 ID, 자격 증명, 환경변수 파일, 인증 로그를 커밋하지 않는다. 아래 명령의 자리표시자를 변경한 로컬 설정 역시 공개 문서에 다시 반영하지 않는다.
+
+```mermaid
+flowchart TD
+  U[개발자 / 운영자] -->|AWS 인증 및 권한| IAM[IAM / Identity Center]
+  IAM --> SSM[Systems Manager Session Manager]
+  subgraph VPC[VPC / 퍼블릭 서브넷 예시]
+    subgraph EC2[EC2 / Amazon Linux 2023]
+      A[SSM Agent] --> L[Linux Shell]
+      J[Jenkins / Docker :8080]
+      N[Nginx :80 / :443] --> D[Django / Gunicorn :8000]
+      D --> P[PostgreSQL :5432]
+      E[EBS gp3]
+    end
+  end
+  A -->|아웃바운드 HTTPS 443| SSM
+  J -->|소스 조회| G[GitHub]
+  U -. SSM 포트 전달 .-> J
+```
+
+Nginx, Gunicorn 및 배포 파이프라인은 목표 구성이다. SSM Agent가 AWS 서비스로 연결을 시작하며 SSH 인바운드 포트를 열 필요가 없다.
+
+## 2. AWS 핵심 개념
+
+| 개념 | 역할 | 설명할 때의 핵심 |
+|---|---|---|
+| Region | 물리적으로 분리된 AWS 서비스 지역 | 지연시간, 비용, 데이터 위치를 고려해 선택 |
+| Availability Zone(AZ) | 리전 내부의 격리된 인프라 영역 | 단일 EC2는 AZ 장애에 취약 |
+| EC2 | 가상 서버 | CPU·메모리·네트워크 자원을 임대 |
+| AMI | OS 및 초기 소프트웨어 이미지 | 인스턴스 시작 시 OS의 기반 |
+| Instance Type | 컴퓨팅 사양 | vCPU, 메모리, 아키텍처 결정 |
+| EBS | 네트워크 연결 블록 스토리지 | OS, DB 파일 저장; EC2 중지 후에도 유지 가능 |
+| VPC | 논리적으로 격리된 네트워크 | IP 범위, 서브넷, 라우팅 관리 |
+| Subnet | VPC 내부 AZ별 IP 범위 | 라우팅에 따라 퍼블릭/프라이빗으로 구분 |
+| Internet Gateway(IGW) | VPC의 인터넷 연결 구성 요소 | 퍼블릭 IP 및 적절한 경로와 함께 사용 |
+| Security Group(SG) | 네트워크 인터페이스 단위 가상 방화벽 | 허용 규칙, 상태 저장(Stateful) |
+| Network ACL | 서브넷 단위 트래픽 제어 | 허용·거부 규칙, Stateless |
+| IAM | AWS API 접근 권한 관리 | 누가 어떤 AWS 리소스에 어떤 작업을 할 수 있는가 |
+| SSM | 서버 관리 서비스 | Session Manager로 SSH 없이 접속 가능 |
+
+**설명 예시:** EC2는 서버 자체이고, VPC와 서브넷은 서버가 위치한 네트워크다. 보안 그룹은 네트워크 접근을 통제하고 IAM은 AWS API 호출 권한을 통제한다. Linux 사용자 권한은 접속 이후 OS 내부에서 수행할 수 있는 작업을 결정한다. 세 계층은 서로 대체할 수 없다.
+
+## 3. EC2 인스턴스 생성
+
+### 3.1 생성 전 결정할 사항
+
+| 설정 | 예시 | 선택 이유 |
+|---|---|---|
+| 리전 | ap-northeast-2 (서울) | 국내 개발자 지연시간 고려 |
+| 이름 태그 | sampleapp-dev-server | 목적 식별 |
+| AMI | Amazon Linux 2023 x86_64 | AWS 환경에 적합한 Linux |
+| 인스턴스 | t3.small(2 vCPU, 2 GiB) 또는 t3.medium(2 vCPU, 4 GiB) | Jenkins와 DB 동시 실행 시 메모리 고려 |
+| EBS | gp3 30 GiB, 암호화 활성화 | 개발 파일, 컨테이너, DB 저장 |
+| 네트워크 | 기본 VPC/퍼블릭 서브넷 예시 | 실습 편의성; 운영은 별도 VPC 검토 |
+| 퍼블릭 IP | 인터넷 아웃바운드가 필요한 경우 활성화 | IGW 경유 패키지 설치 및 SSM 통신 |
+| 키 페어 | SSM 전용이면 없이 진행 가능 | SSH 키 관리 부담 감소; SSM 준비 필수 |
+| IAM 인스턴스 프로파일 | sampleapp-dev-ec2-role 예시 | SSM Agent의 AWS 서비스 인증 |
+| IMDS | IMDSv2 Required | 메타데이터 접근 보호 |
+| CPU 크레딧 | Standard 예시 | 지속적인 버스트 시 추가 CPU 과금 방지, 성능 제한 가능 |
+
+T 계열은 기본 CPU 성능과 CPU 크레딧을 사용하는 버스터블 인스턴스다. Standard에서는 크레딧 소진 시 기본 성능 수준으로 제한될 수 있고 Unlimited에서는 조건에 따라 초과 크레딧 비용이 발생한다. 결제용 AWS 크레딧과 CPU 크레딧은 다른 개념이다. 무료 여부는 계정의 가입 시점, 플랜, 대상 서비스 및 크레딧 조건에 따라 확인한다.
+
+### 3.2 콘솔 생성 절차
+
+1. AWS 콘솔 로그인 → 서울 리전 선택 → EC2 → Instances → Launch instances.
+2. Name, AMI, Instance type 선택.
+3. SSM 접속을 사용할 경우 키 페어 없이 진행할 수 있다. SSM이 정상 작동하지 않으면 접근이 불가능할 수 있으므로 역할과 네트워크를 먼저 준비한다.
+4. Network settings에서 VPC, 서브넷, 퍼블릭 IP 할당 여부, 보안 그룹 지정. 초기 인바운드는 비워 둔다.
+5. Configure storage에서 gp3 크기와 암호화 여부, 종료 시 볼륨 삭제 설정을 확인한다.
+6. Advanced details에서 IAM instance profile 및 IMDSv2 필수 설정을 선택한다. 필요하면 종료 보호와 크레딧 옵션을 지정한다.
+7. Launch instances → Running 상태 및 Status checks 통과 확인.
+8. 인스턴스 ID, IP, SG ID, 볼륨 ID, 역할 이름을 기록한다. 실제 비밀번호나 액세스 키는 문서에 넣지 않는다.
+
+### 3.3 생명주기와 과금
+
+| 작업 | 의미 | 주의사항 |
+|---|---|---|
+| Start | 중지 인스턴스 시작 | 컴퓨팅 과금 재개 |
+| Stop | 컴퓨팅 중지 | EBS, 스냅샷, 할당된 IP 등 별도 비용 가능 |
+| Reboot | OS 재부팅 | 일반적으로 IP 유지, 컴퓨팅 과금 계속 |
+| Terminate | 인스턴스 삭제 | Delete on termination 설정에 따라 EBS도 삭제 가능 |
+
+자동 할당 퍼블릭 IPv4는 Stop/Start 시 변경될 수 있다. Elastic IP로 고정할 수 있지만 퍼블릭 IPv4 비용을 확인해야 한다. EC2가 Running이라고 애플리케이션이 정상 동작하는 것은 아니다.
+
+## 4. 보안 그룹과 네트워크
+
+### 4.1 IP와 CIDR
+
+`10.0.1.10`은 사설 IP 예시로 VPC 내부 통신에 사용한다. 인터넷에서는 퍼블릭 IP 또는 공개 로드밸런서를 이용한다. `203.0.113.10/32`는 단일 IPv4 주소를 뜻하는 문서용 예시이고 `0.0.0.0/0`은 모든 IPv4 주소를 뜻한다. IPv6의 전체 범위는 `::/0`이다. 공유기의 `192.168.x.x` 같은 사설 주소가 아닌 인터넷에서 관측되는 공인 출발지 IP를 SG에 등록해야 한다. VPN, 동적 IP, CGNAT에 따라 달라질 수 있다.
+
+### 4.2 권장 규칙
+
+| 포트 | 용도 | SSM 전용 개발 서버 | 공개 웹서비스 전환 시 |
+|---|---|---|---|
+| TCP 22 | SSH | 미허용 | 원칙적으로 미허용 |
+| TCP 80 | HTTP | 미허용 | 필요시 HTTPS 리다이렉트 |
+| TCP 443 | HTTPS | 미허용 | 서비스 공개 대상 허용 |
+| TCP 8080 | Jenkins | 미허용 | 외부 직접 공개하지 않음 |
+| TCP 8000 | Gunicorn | 미허용 | Nginx 내부 통신 |
+| TCP 5432 | PostgreSQL | 미허용 | DB 분리 시 앱 SG만 허용 |
+
+아웃바운드는 초기 실습에서 기본 전체 허용을 사용할 수 있다. 강화 시 HTTPS 443, DNS 및 필요한 서비스 경로를 검토한다. SG는 Stateful이므로 허용된 연결의 응답을 위한 역방향 규칙은 별도 필요 없다. 여러 SG가 연결된 경우 허용 규칙은 합집합이다. SG에는 명시적 Deny 규칙이 없다.
+
+### 4.3 콘솔 설정
+
+EC2 → Network & Security → Security Groups → Create security group → 이름/설명/VPC 선택 → Inbound rules 비워 두기 → Outbound rules 설정 → Create. 기존 인스턴스에 적용하려면 Instances → 대상 → Actions → Security → Change security groups. 규칙 수정은 SG → Edit inbound rules에서 수행하며 해당 SG를 사용하는 모든 리소스에 영향이 있다.
+
+일시적으로 8080을 직접 시험할 경우 Custom TCP, 포트 8080, My IP 또는 확인한 공인 IPv4 `/32`만 등록하고 시험 후 삭제한다. Jenkins 인증과 TLS가 없는 공개 노출은 피한다.
+
+### 4.4 통신 경로 설명
+
+외부 브라우저 → 인터넷 → EC2 퍼블릭 IPv4/IGW → 서브넷 라우팅 및 NACL → SG → OS 방화벽 → 리스닝 소켓 또는 Docker 포트 매핑 → 애플리케이션.
+
+퍼블릭 서브넷은 IGW로 향하는 기본 경로가 있는 서브넷을 뜻한다. 퍼블릭 서브넷이라는 사실만으로 모든 인스턴스가 인터넷 접근 가능한 것은 아니다. 직접 인터넷 통신에는 퍼블릭 IP 등 추가 조건이 필요하다. 프라이빗 서브넷에서는 NAT 또는 SSM VPC 엔드포인트 등을 설계해야 하며 비용이 발생할 수 있다.
+
+## 5. IAM 사용자·그룹·정책·역할
+
+| 개념 | 설명 |
+|---|---|
+| Root | AWS 계정의 최상위 자격 증명; 일상 사용 금지, MFA 적용 |
+| IAM User | AWS API 또는 콘솔에 접근하는 개별 IAM 주체 |
+| IAM Group | IAM User에 공통 권한을 부여하는 그룹; 직접 로그인 불가 |
+| IAM Policy | Effect, Action, Resource, Condition 등으로 권한 정의 |
+| IAM Role | 신뢰 정책에 따라 사용자/서비스가 임시 자격 증명을 얻는 역할 |
+| Instance Profile | EC2에 IAM Role을 전달하는 컨테이너 |
+| IAM Identity Center | 사람의 중앙 관리 및 임시 자격 증명 기반 접근에 권장되는 방식 |
+
+정책 평가의 기본은 암묵적 거부이며 명시적 Allow가 필요하다. 적용 가능한 명시적 Deny는 Allow보다 우선한다. IAM 그룹은 Linux 그룹과 다르며 IAM 사용자를 만들어도 OS 계정이 자동으로 개인별 생성되지는 않는다.
+
+### 5.1 EC2용 Role 생성 (사람의 접근 권한과 별개)
+
+1. IAM → Roles → Create role.
+2. Trusted entity type: AWS service → Use case: EC2.
+3. Permissions에서 `AmazonSSMManagedInstanceCore` 선택.
+4. 이름 `sampleapp-dev-ec2-role`로 생성.
+5. EC2 생성 시 IAM instance profile 선택, 또는 기존 EC2 → Actions → Security → Modify IAM role.
+6. SSM Agent 및 Fleet Manager의 관리 노드 등록 상태 확인.
+
+EC2 역할은 SSM Agent가 AWS에 인증하는 권한을 부여한다. 사람에게 이 역할의 권한을 붙이는 것만으로 Session Manager 접속 권한이 생기는 것은 아니다. EC2 역할의 자격 증명은 서버 내 프로그램도 접근할 수 있으므로 최소 권한을 유지한다.
+
+### 5.2 개발자용 정책 생성 예제
+
+IAM → Policies → Create policy → JSON 탭 → 다음 예제 입력 → Review → `DevEC2SessionAccessPolicy` 생성. `ACCOUNT_ID`와 `INSTANCE_ID`를 실제 값으로 변경한다. 예제는 IAM User의 CLI 접속(기본 셸 및 로컬 포트 전달) 기준이다. 콘솔 사용에는 공식 샘플의 추가 조회 권한을 검토한다.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "StartSessionOnOneInstance",
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": [
+        "arn:aws:ec2:ap-northeast-2:ACCOUNT_ID:instance/INSTANCE_ID",
+        "arn:aws:ssm:ap-northeast-2:ACCOUNT_ID:document/SSM-SessionManagerRunShell",
+        "arn:aws:ssm:ap-northeast-2::document/AWS-StartPortForwardingSession"
+      ]
+    },
+    {
+      "Sid": "ManageOwnSessions",
+      "Effect": "Allow",
+      "Action": ["ssm:ResumeSession", "ssm:TerminateSession", "ssmmessages:OpenDataChannel"],
+      "Resource": "arn:aws:ssm:ap-northeast-2:ACCOUNT_ID:session/${aws:username}-*"
+    },
+    {
+      "Sid": "ReadInstanceStatus",
+      "Effect": "Allow",
+      "Action": ["ec2:DescribeInstances", "ec2:DescribeInstanceStatus", "ssm:DescribeInstanceInformation"],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+기본 셸 세션 문서와 세션 ARN은 계정 및 인증 방식에 따라 공식 샘플과 실제 리소스를 확인한다. `${aws:username}`은 IAM User 예시이며 AssumeRole/Identity Center에 그대로 사용하면 안 된다. 일부 Describe API는 리소스 단위 제한이 불가능하여 `*`가 필요하다. 이 정책은 특정 인스턴스의 모든 로컬 포트 전달을 허용할 수 있으므로 Jenkins만 허용하려면 제한된 커스텀 세션 문서 등을 별도 검토한다.
+
+### 5.3 운영자 추가 정책
+
+개발자 공통 정책에 다음 정책을 추가로 부여하는 방식이다. 인스턴스 생성/삭제, SG 변경, IAM 변경은 포함하지 않는다.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["ec2:StartInstances", "ec2:StopInstances", "ec2:RebootInstances"],
+    "Resource": "arn:aws:ec2:ap-northeast-2:ACCOUNT_ID:instance/INSTANCE_ID"
+  }]
+}
+```
+
+이름 예시: `DevEC2OperatorPolicy`. 인스턴스 타입 변경은 별도 `ec2:ModifyInstanceAttribute` 권한과 대상/조건 검토가 필요하다. 이 권한은 다른 속성도 변경할 수 있으므로 무조건 부여하지 않는다.
+
+### 5.4 그룹과 사용자 추가
+
+1. IAM → User groups → Create group → `Developers` 생성 → 개발자 정책 연결.
+2. `Operators` 생성 → 개발자 정책 및 운영자 정책 연결.
+3. IAM → Users → Create user → 개인별 사용자 이름 지정(예: `sampleapp_dev1`).
+4. 콘솔 접근이 필요한 경우 콘솔 로그인 옵션 설정. 가능하면 Identity Center를 우선 사용하고, IAM User 방식은 실습 또는 필요한 경우로 제한한다.
+5. Permissions → Add user to group → 해당 그룹 선택 → 생성.
+6. 사용자 보안 자격 증명에서 MFA 등록. CLI는 가능하면 임시 자격 증명 사용. 불필요한 장기 Access Key는 생성하지 않는다.
+7. 해당 사용자로 로그인하여 허용 작업과 거부 작업을 모두 검증한다.
+
+| 작업 | Developers | Operators |
+|---|---|---|
+| EC2 조회, 대상 SSM 접속 | 허용 | 허용 |
+| 대상 EC2 Start/Stop/Reboot | 미부여 | 허용 |
+| 신규 EC2 생성/삭제 | 미부여 | 미부여 |
+| IAM/SG 변경 | 미부여 | 미부여 |
+
+**중요:** SSM 셸에서 기본 `ssm-user`가 sudo 권한을 가진 환경이라면 개발자도 OS 관리자 작업이 가능하다. AWS API 권한 분리만으로 서버 내부 권한이 분리되지 않는다. Session Manager Run As, 개인별 OS 계정, sudoers 및 파일 권한을 별도로 설계하고 테스트해야 한다. Docker 그룹 역시 사실상 root 수준 권한을 줄 수 있다.
+
+## 6. SSM 접속과 포트 포워딩
+
+### 6.1 동작 원리
+
+AWS 사용자가 StartSession API를 요청하면 AWS가 IAM 권한을 평가한다. 등록된 SSM Agent와 클라이언트 사이에 관리형 세션 채널을 구성한다. 서버는 AWS SSM 관련 엔드포인트로 아웃바운드 HTTPS 통신이 가능해야 한다. EC2 IAM 역할, 사용자 IAM 정책, Agent 동작, 네트워크 네 요소가 모두 필요하다.
+
+콘솔: EC2 → Instances → 대상 → Connect → Session Manager → Connect.
+
+```bash
+# EC2 내부에서 점검
+sudo systemctl status amazon-ssm-agent
+sudo journalctl -u amazon-ssm-agent -n 100 --no-pager
+```
+
+로컬 PC에는 AWS CLI와 Session Manager plugin이 필요하다. AWS CLI 인증을 완료한 후 아래 예제에서 실제 인스턴스 ID를 사용한다.
+
+```powershell
+aws sts get-caller-identity
+aws ssm start-session --target INSTANCE_ID --region ap-northeast-2
+# Jenkins: 로컬 18080 → EC2 8080 (PowerShell 한 줄 명령)
+aws ssm start-session --target INSTANCE_ID --region ap-northeast-2 --document-name AWS-StartPortForwardingSession --parameters 'portNumber=8080,localPortNumber=18080'
+# PostgreSQL: 로컬 15432 → EC2 5432 (별도 터미널)
+aws ssm start-session --target INSTANCE_ID --region ap-northeast-2 --document-name AWS-StartPortForwardingSession --parameters 'portNumber=5432,localPortNumber=15432'
+```
+
+Jenkins는 `http://127.0.0.1:18080`, DB 클라이언트는 `127.0.0.1:15432`로 연결한다. 터미널 세션을 유지해야 한다. 포트 포워딩은 네트워크 연결만 제공하므로 애플리케이션 인증은 여전히 필요하다. 포트 전달/SSH 세션의 내용 자체는 Session Manager 세션 로깅을 지원하지 않는다. CloudTrail API 감사와 앱 로그를 별도로 사용한다.
+
+## 7. Amazon Linux 2023 기본 세팅
+
+이후 명령은 특별한 표시가 없는 한 EC2 Linux 셸에서 수행한다. 기존 서비스가 있다면 상태 확인 후 변경하고, DB 초기화나 마이그레이션 전에는 백업한다.
+
+```bash
+cat /etc/os-release
+whoami
+hostname
+lscpu
+free -h
+df -h
+lsblk
+sudo dnf check-release-update
+# 설치된 AL2023 릴리스 기준 패키지 업데이트
+sudo dnf upgrade -y
+sudo dnf install -y git curl python3 python3-pip
+```
+
+AL2023은 버전별 저장소를 사용한다. 필요한 패키지가 없으면 지원되는 새 릴리스로의 업그레이드를 검토하며, 무작정 최신 릴리스로 변경하기보다 테스트한다.
+
+### 7.1 애플리케이션 계정과 디렉터리
+
+```bash
+id sampleapp || sudo useradd --create-home --shell /bin/bash sampleapp
+sudo install -d -o sampleapp -g sampleapp -m 0750 /opt/sampleapp
+sudo install -d -o sampleapp -g sampleapp -m 0750 /opt/sampleapp/{config,logs,scripts}
+sudo -u sampleapp -H git clone https://github.com/YOUR_ORG/YOUR_REPOSITORY.git /opt/sampleapp/app
+```
+
+기존 `/opt/sampleapp/app`이 있으면 먼저 `git -C /opt/sampleapp/app status` 등을 확인하고 중복 clone하지 않는다. 비공개 저장소는 최소 권한의 deploy key 또는 토큰을 사용하며 명령어 URL에 비밀값을 넣지 않는다.
+
+- `sudo -u sampleapp`: 지정된 OS 사용자로 실행한다.
+- `-H`: 대상 사용자 홈을 사용한다.
+- `/opt/sampleapp/app`: 애플리케이션 소스 경로.
+- Linux 소유권과 권한을 통해 앱이 root로 실행되지 않게 한다.
+
+## 8. PostgreSQL 17 설치 및 구성
+
+PostgreSQL은 관계형 DBMS이며, `psql`은 클라이언트다. 패키지 설치, DB 클러스터 초기화, 서비스 기동, 역할 및 데이터베이스 생성은 각각 별개의 작업이다.
+
+```bash
+sudo dnf list --available 'postgresql17*'
+sudo dnf install -y postgresql17 postgresql17-server
+rpm -ql postgresql17-server | grep -E 'setup|systemd|service'
+systemctl list-unit-files | grep postgres
+```
+
+AL2023 패키지의 일반적인 예시(실제 setup 명령과 서비스 명칭을 위 출력으로 확인):
+
+```bash
+# 신규 DB 클러스터에 한하여 실행. 기존 PGDATA에 데이터가 있으면 실행하지 않는다.
+sudo postgresql-setup --initdb
+sudo systemctl enable --now postgresql
+sudo systemctl status postgresql --no-pager
+sudo -u postgres psql -c 'SELECT version();'
+```
+
+초기화 실패 또는 기동 실패 시 재초기화하거나 데이터를 삭제하지 말고 먼저 로그를 확인한다.
+
+```bash
+sudo journalctl -u postgresql -n 100 --no-pager
+sudo ls -al /var/lib/pgsql/data
+sudo ss -lntp | grep 5432
+```
+
+### 8.1 DB와 역할 생성
+
+```bash
+sudo -u postgres psql
+```
+
+```sql
+CREATE ROLE sampleapp_app LOGIN;
+\password sampleapp_app
+CREATE DATABASE sampleapp_db OWNER sampleapp_app;
+\l
+\du
+\c sampleapp_db
+\dn
+SHOW listen_addresses;
+SHOW hba_file;
+SHOW config_file;
+\q
+```
+
+`\password`로 비밀번호를 입력하면 SQL 명령에 평문을 직접 작성할 필요가 없다. 개발환경 예시로 DB 소유자를 앱 계정으로 지정했으며 운영환경에서는 마이그레이션 계정과 런타임 계정을 분리하는 편이 안전하다. 기존 DB/역할이 있으면 생성하지 말고 권한과 소유자를 확인한다.
+
+### 8.2 네트워크 및 인증
+
+동일 EC2의 Django가 접속한다면 PostgreSQL의 `listen_addresses = 'localhost'` 설정을 유지한다. `pg_hba.conf`는 연결 방식, DB, 역할, 출발지와 인증 방식을 통제한다. 기존 규칙의 순서 및 범위를 확인한 후 필요한 경우 다음과 같이 로컬 TCP 인증을 설정한다.
+
+```conf
+host    sampleapp_db    sampleapp_app    127.0.0.1/32    scram-sha-256
+host    sampleapp_db    sampleapp_app    ::1/128         scram-sha-256
+```
+
+```bash
+sudo systemctl reload postgresql
+psql -h 127.0.0.1 -U sampleapp_app -d sampleapp_db -W
+```
+
+`listen_addresses` 변경은 서비스 재시작이 필요하다. `pg_hba.conf`는 첫 매칭 규칙이 적용된다. 외부 접속은 SG의 5432 개방 대신 SSM 터널을 권장한다. PostgreSQL role의 기존 평문 비밀번호는 조회할 수 없으므로 필요 시 안전하게 재설정한다.
+
+## 9. Docker와 Jenkins
+
+Docker는 이미지 기반으로 프로세스와 실행환경을 격리한다. 이미지와 컨테이너는 다르며, 컨테이너 삭제 후에도 유지할 데이터는 볼륨에 저장한다. Jenkins는 Git 소스를 가져와 빌드·테스트·배포를 오케스트레이션하는 CI/CD 서버다.
+
+```bash
+sudo dnf install -y docker
+sudo systemctl enable --now docker
+sudo docker version
+sudo docker volume create jenkins_home
+# 신규 컨테이너 예시. 기존 Jenkins가 있으면 먼저 docker ps -a로 확인.
+sudo docker run -d --name jenkins --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -v jenkins_home:/var/jenkins_home \
+  jenkins/jenkins:lts
+sudo docker ps
+sudo docker logs --tail 100 jenkins
+sudo docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword
+```
+
+`lts` 태그는 변경될 수 있다. 재현 가능한 구축에는 검증된 버전 또는 digest 고정을 권장한다. 초기 관리자 비밀번호는 외부 공유하지 않는다. SSM 터널로 Jenkins에 접속하여 초기 설정, 플러그인 설치, 관리자 생성 및 인증/인가 설정을 진행한다. Agent 연결 포트 50000은 필요할 때만 구성한다. Docker socket을 Jenkins 컨테이너에 무조건 마운트하지 않는다(호스트 관리자 수준 접근 위험).
+
+```bash
+curl -I --max-time 5 http://127.0.0.1:8080
+sudo docker inspect jenkins --format '{{json .NetworkSettings.Ports}}'
+```
+
+CI/CD 목표: Git checkout → 의존성 설치 → 테스트 → 빌드 → 배포 → 헬스체크 → 실패 시 롤백. 위 Docker 명령만으로 파이프라인까지 구성된 것은 아니다. 배포용 자격 증명은 Jenkins Credentials 등으로 관리하고, 운영 작업은 제한된 배포 계정/Agent에 위임한다.
+
+## 10. Django / Gunicorn / Nginx (후속 구축 예시)
+
+Django는 애플리케이션 프레임워크, Gunicorn은 WSGI 애플리케이션 서버, Nginx는 클라이언트 요청을 받아 전달하는 Reverse Proxy 및 정적 파일 서버다. 프론트엔드 기술과 실제 WSGI 모듈명은 저장소에서 확인한다.
+
+```bash
+sudo -u sampleapp -H python3 -m venv /opt/sampleapp/venv
+sudo -u sampleapp -H /opt/sampleapp/venv/bin/pip install -r /opt/sampleapp/app/backend/requirements.txt
+# Gunicorn이 requirements에 없다면 프로젝트 의존성으로 추가하고 버전 관리
+```
+
+환경변수 설정은 프로젝트의 settings 구현을 확인한다. `DEBUG=False`, DB 호스트/포트/계정, SECRET_KEY, ALLOWED_HOSTS, CSRF_TRUSTED_ORIGINS 등을 환경에 맞게 설정하고 비밀번호를 Git에 올리지 않는다. `/opt/sampleapp/config/backend.env`는 예시이며 root 소유 0600 권한으로 관리하는 것을 권장한다.
+
+```ini
+# /etc/systemd/system/sampleapp-backend.service (예시)
+[Unit]
+Description=SampleApp Django Backend
+After=network.target postgresql.service
+
+[Service]
+User=sampleapp
+Group=sampleapp
+WorkingDirectory=/opt/sampleapp/app/backend
+EnvironmentFile=/opt/sampleapp/config/backend.env
+# PROJECT_WSGI_MODULE은 실제 모듈로 교체
+ExecStart=/opt/sampleapp/venv/bin/gunicorn --bind 127.0.0.1:8000 --workers 2 PROJECT_WSGI_MODULE:application
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+동일 환경변수를 로드한 상태에서 DB 백업 후 `python manage.py check --deploy`, `python manage.py migrate --plan`, `python manage.py migrate`를 수행한다. 실제 실행 방법은 프로젝트 환경설정에 맞춘다.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now sampleapp-backend
+sudo journalctl -u sampleapp-backend -n 100 --no-pager
+sudo dnf install -y nginx
+```
+
+```nginx
+# /etc/nginx/conf.d/sampleapp.conf (HTTP 실습 예시)
+server {
+    listen 80;
+    server_name _;
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+```bash
+sudo nginx -t
+sudo systemctl enable --now nginx
+curl -I http://127.0.0.1
+```
+
+기존 기본 server 블록과 충돌하거나 다른 가상호스트로 연결되지 않는지 확인한다. 실제 공개 서비스는 도메인과 TLS 설정, 정적 파일 또는 프론트엔드 빌드 결과물 경로 및 API 경로를 별도로 구성한다. 위 설정은 구조 설명용이며 특정 프로젝트 소스를 검사한 배포 설정이 아니다.
+
+## 11. 장애 대응: 실제 구축 사례
+
+| 현상 | 의미/원인 후보 | 점검 및 조치 |
+|---|---|---|
+| `git: command not found` | Git 미설치 | `sudo dnf install -y git` |
+| `protocol ' https' is not supported` | 역슬래시 뒤 공백이 URL에 포함 | 한 줄 clone 또는 줄 끝에만 `\` 사용 |
+| `is not a git command` | clone 서브 명령 누락 | `git clone URL PATH` |
+| PostgreSQL systemctl 실패 | 미초기화, 권한, 설정 등 가능 | journalctl 확인 후 원인별 조치; 로그 확인 전 원인 미확정 |
+| Jenkins 내부 HTTP 403 | HTTP 서버 응답 확인; 인증/인가 등 거부 가능 | 로그 및 인증 설정 점검; 403만으로 외부 통신 성공 판단 불가 |
+| 외부 브라우저 Timeout | 라우팅, SG, NACL, OS 방화벽 등 | 퍼블릭 IP와 출발지 IP 및 포트 확인 |
+| Connection refused | 리스너 미기동, 바인딩, 포트 매핑 또는 적극적 거부 | ss, systemctl, docker ps 점검 |
+| SSM AccessDenied | 사용자 정책/문서/대상 권한 문제 가능 | IAM 정책 및 실제 ARN, CloudTrail 점검 |
+| SSM TargetNotConnected | Agent 등록/역할/네트워크/리전 문제 가능 | Agent 로그 및 관리 노드 확인 |
+
+### 11.1 장애 분석 순서
+
+```bash
+# 1. 프로세스 및 자원
+sudo systemctl --failed
+free -h
+df -h
+# 2. 포트 리스닝 및 컨테이너
+sudo ss -lntp
+sudo docker ps -a
+# 3. 로컬 응답
+curl -v --max-time 5 http://127.0.0.1:8080
+# 4. 서비스 로그
+sudo journalctl -u postgresql -n 100 --no-pager
+sudo docker logs --tail 100 jenkins
+```
+
+Windows에서 직접 접근 시험이 허용된 경우 `Test-NetConnection PUBLIC_IP -Port 8080`으로 TCP 연결을 확인한다. SSM 터널은 `Test-NetConnection 127.0.0.1 -Port 18080`으로 점검한다.
+
+**가상 장애 사례:** EC2 내부에서 `curl -I --max-time 5 http://10.0.1.10:8080` 실행 후 Jenkins의 403 응답을 받았다고 가정한다. 이는 해당 내부 경로에서 HTTP 응답이 왔음을 보여준다. 외부 접근 실패가 SG 문제라고 단정할 수 없으며, 공인 IP, 라우팅, 포트 바인딩 등 네트워크 계층과 애플리케이션 인증 계층을 분리해 확인해야 한다. 이 가이드의 localhost 바인딩 권장 설정을 적용하면 프라이빗 IP로의 직접 접근이 의도적으로 제한된다.
+
+## 12. 과금·보안·운영 관리
+
+| 위험 | 예방/탐지 |
+|---|---|
+| AWS 계정 탈취 | Root 및 사용자 MFA, 임시 자격 증명, 장기 키 최소화 |
+| 무단 리소스 생성 | 최소 권한, 서비스 쿼터 검토, 조직 환경에서는 SCP 검토 |
+| 서버 무단 접근 | 인바운드 최소화, SSM, 개인별 OS 권한 및 감사 |
+| 과도한 비용 | AWS Budgets, Cost Anomaly Detection, Billing 및 크레딧 잔액 확인 |
+| CPU/메모리/디스크 부족 | CloudWatch, Agent 기반 메모리/파일시스템 지표, Docker 사용량 |
+| DB 손실 | pg_dump, EBS 스냅샷, 별도 보관 및 복구 테스트 |
+| 보안 취약점 | OS/컨테이너/Jenkins 플러그인 업데이트 및 검증 |
+
+AWS Budgets 알림은 실시간 하드 캡이 아니다. Budget Actions도 설정한 지원 작업에 한정되며 전체 과금을 즉시 차단하지 않는다. Cost Explorer/Billing 수치는 지연될 수 있다. EC2 중지 후에도 EBS·스냅샷·퍼블릭 IPv4 등 비용이 남을 수 있다. CPUUtilization, CPUCreditBalance, NetworkIn/Out 등을 점검하고, 메모리와 파일시스템 사용률은 CloudWatch Agent 등의 별도 수집이 필요하다. 모든 AWS 서비스가 무료인 것은 아니므로 모니터링 기능의 비용도 확인한다.
+
+백업 예시(접근 제한된 경로에 보관하고 별도 저장소로 안전하게 복제):
+
+```bash
+(umask 077; sudo -u postgres pg_dump -Fc sampleapp_db > "$HOME/sampleapp_db_$(date +%F).dump")
+```
+
+백업 파일의 권한과 암호화를 확인한다. DB 덤프는 전체 클러스터 역할/설정까지 모두 포함하지 않으며, 실제 복구 훈련이 필요하다. EBS 스냅샷은 DB 일관성 보장 절차를 함께 고려한다.
+
+## 13. 구축 검증 체크리스트
+
+- [ ] EC2 사양, IP, EBS 암호화 및 삭제 정책 확인
+- [ ] Root MFA 및 비용 알림 설정
+- [ ] SG 인바운드 불필요 포트 제거, SSM 연결 확인
+- [ ] 개발자 및 운영자 IAM 허용/거부 작업 검증
+- [ ] OS 사용자 권한 및 sudo/Docker 접근 검증
+- [ ] Git clone 성공 및 저장소 접근 권한 확인
+- [ ] PostgreSQL 서비스 기동, DB 인증 및 로컬 접속 확인
+- [ ] Jenkins 기동, SSM 터널 및 로그인 확인
+- [ ] Django DB 연동 및 migration 확인
+- [ ] Gunicorn/systemd/Nginx 기동 및 헬스체크
+- [ ] CI/CD 빌드·테스트·배포·롤백 검증
+- [ ] 로그, 모니터링, 백업 및 복구 확인
+
+체크리스트는 독자가 자신의 실습 환경에서 직접 검증하기 위한 것이다.
+
+## 14. 다른 개발자에게 설명하기 위한 핵심 질문과 답변
+
+**Q1. EC2를 생성하면 왜 바로 서비스에 접속할 수 없는가?**  
+EC2는 컴퓨팅 자원일 뿐이다. 네트워크 경로, 보안 그룹, OS 리스너, 애플리케이션 실행 및 인증이 별도로 충족되어야 한다.
+
+**Q2. SSM과 SSH의 차이는?**  
+일반 SSH는 서버의 SSH 리스너까지 네트워크 접근과 SSH 인증이 필요하다. SSM은 AWS IAM 인증 및 Agent의 아웃바운드 연결을 활용하므로 인바운드 22 포트를 개방하지 않아도 된다.
+
+**Q3. EC2 IAM Role과 개발자 IAM Policy는 왜 모두 필요한가?**  
+Role은 서버가 AWS 서비스에 접근하는 권한이고 개발자 정책은 사람이 AWS API를 통해 접속하거나 서버를 제어하는 권한이다. 인증 주체가 다르다.
+
+**Q4. SG에서 5432를 차단해도 Django가 DB에 접근하는 이유는?**  
+동일 호스트의 localhost 연결은 EC2 네트워크 인터페이스를 통한 외부 통신이 아니므로 SG를 거치지 않는다. DB 인증과 로컬 권한은 여전히 적용된다.
+
+**Q5. 인스턴스를 중지하면 비용이 모두 사라지는가?**  
+컴퓨팅 비용은 일반적으로 중단되지만 EBS 등 남아 있는 리소스와 부가 서비스 비용은 계속 발생할 수 있다.
+
+**Q6. Jenkins가 403을 반환하면 서비스가 죽은 것인가?**  
+아니다. 적어도 해당 요청에 HTTP 응답을 반환한 서버가 존재한다. 인증/인가 오류와 네트워크 연결 실패는 구별해야 한다.
+
+**Q7. 운영자에게 AdministratorAccess를 부여하지 않은 이유는?**  
+담당 서버를 운영하는 데 필요한 작업만 허용하여 오작동, 계정 탈취, 무단 리소스 생성에 따른 피해 범위를 줄이기 위해서다.
+
+**Q8. 개발 서버를 한 대에 구성한 이유와 한계는?**  
+구축 비용과 관리 복잡성을 낮출 수 있지만 Jenkins 빌드와 DB가 CPU/메모리를 경쟁하고 단일 장애점이 된다. 운영 규모에 따라 DB, CI Agent, 애플리케이션을 분리한다.
+
+## 15. 공식 참고 문서
+
+- [EC2 시작 가이드](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/EC2_GetStarted.html)
+- [EC2 인스턴스 IAM 역할](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/iam-roles-for-amazon-ec2.html)
+- [EC2 역할 연결](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/attach-iam-role.html)
+- [SSM 인스턴스 권한](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-getting-started-instance-profile.html)
+- [Session Manager IAM 정책 예제](https://docs.aws.amazon.com/ko_kr/systems-manager/latest/userguide/getting-started-restrict-access-quickstart.html)
+- [Session Manager 세션 시작 및 포트 전달](https://docs.aws.amazon.com/ko_kr/systems-manager/latest/userguide/session-manager-working-with-sessions-start.html)
+- [Session Manager 개요 및 로깅 제한](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html)
+- [AL2023 PostgreSQL 17 패키지 릴리스 정보](https://docs.aws.amazon.com/linux/al2023/release-notes/new-AL2023.6-AL2023.7.html)
+- [Jenkins Docker 설치](https://www.jenkins.io/doc/book/installing/docker/)
+
+위 링크는 원본 가이드의 공식 참고 자료를 유지한 것이다. 콘솔 메뉴, 패키지 버전 및 정책은 변경될 수 있으므로 실제 환경에 적용하기 전에 확인한다.
